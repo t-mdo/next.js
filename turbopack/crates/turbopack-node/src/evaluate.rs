@@ -471,6 +471,32 @@ impl NodeJsConnectError {
     }
 }
 
+/// The worker an operation was running on exited, or was terminated, before the operation
+/// finished.
+///
+/// The evaluated code may already have run partly, so the operation is not retried on another
+/// worker: it fails instead.
+#[derive(Debug)]
+pub(crate) struct WorkerExitedError;
+
+impl std::fmt::Display for WorkerExitedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The worker thread exited, or was terminated, before the task finished"
+        )
+    }
+}
+
+impl std::error::Error for WorkerExitedError {}
+
+impl WorkerExitedError {
+    /// Whether there is a [`WorkerExitedError`] anywhere in the cause chain of `err`.
+    fn is_in(err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| cause.is::<Self>())
+    }
+}
+
 struct PoolErrorHandler;
 
 /// Number of attempts before we start slowing down the retry.
@@ -482,8 +508,12 @@ impl futures_retry::ErrorHandler<anyhow::Error> for PoolErrorHandler {
     type OutError = anyhow::Error;
 
     fn handle(&mut self, attempt: usize, err: anyhow::Error) -> RetryPolicy<Self::OutError> {
-        // A process that cannot connect to us will not be able to on a retry either.
-        if attempt >= MAX_ATTEMPTS || NodeJsConnectError::find(&err).is_some() {
+        // A process that cannot connect to us will not be able to on a retry either. An operation
+        // whose worker exited is not replayed on another worker.
+        if attempt >= MAX_ATTEMPTS
+            || NodeJsConnectError::find(&err).is_some()
+            || WorkerExitedError::is_in(&err)
+        {
             RetryPolicy::ForwardError(err)
         } else if attempt >= MAX_FAST_ATTEMPTS {
             RetryPolicy::WaitRetry(Duration::from_secs(1))
@@ -594,6 +624,12 @@ pub(crate) async fn custom_evaluate(
                 }
                 .resolved_cell()
                 .emit();
+                return Ok(Vc::cell(None));
+            }
+            if WorkerExitedError::is_in(&err) {
+                // The worker exited after it was picked for this operation, so the operation
+                // fails like one whose worker exits while it runs.
+                emit_operation_failure(&evaluate_context, &err, &pool).await?;
                 return Ok(Vc::cell(None));
             }
             return Err(err);
@@ -754,6 +790,31 @@ pub async fn evaluate(
     .await
 }
 
+/// Reports an operation whose Node.js subprocess crashed or whose worker thread exited (or that
+/// failed with some other IPC error) before it sent a response. Converts it into a synthesized
+/// issue with whatever diagnostic context the pool managed to capture, so the user sees a real
+/// error message instead of an internal turbo-tasks execution-failed cascade.
+async fn emit_operation_failure<T: EvaluateContext>(
+    evaluate_context: &T,
+    err: &anyhow::Error,
+    pool: &EvaluatePool,
+) -> Result<()> {
+    let runtime = if WorkerExitedError::is_in(err) {
+        "Node.js worker thread exited"
+    } else {
+        "Node.js subprocess crashed"
+    };
+    let message = match evaluate_context.crash_context_prefix() {
+        Some(prefix) => format!(
+            "{runtime} while evaluating {prefix}: {}",
+            PrettyPrintError(err)
+        ),
+        None => format!("{runtime} while evaluating: {}", PrettyPrintError(err)),
+    };
+    let synthetic = StructuredError::from_message("Error".to_string(), message);
+    evaluate_context.emit_error(synthetic, pool).await
+}
+
 /// Repeatedly pulls from the Operation until we receive a
 /// value/error/end.
 async fn pull_operation<T: EvaluateContext>(
@@ -769,25 +830,7 @@ async fn pull_operation<T: EvaluateContext>(
         let bytes = match recv_result {
             Ok(bytes) => bytes,
             Err(err) => {
-                // The Node.js subprocess crashed (or some other IPC failure
-                // closed the connection) before sending a response. Convert
-                // this into a synthesized issue with whatever diagnostic
-                // context the pool managed to capture, so the user sees a
-                // real error message instead of an internal turbo-tasks
-                // execution-failed cascade.
-                let message = match evaluate_context.crash_context_prefix() {
-                    Some(prefix) => format!(
-                        "Node.js subprocess crashed while evaluating {}: {}",
-                        prefix,
-                        PrettyPrintError(&err)
-                    ),
-                    None => format!(
-                        "Node.js subprocess crashed while evaluating: {}",
-                        PrettyPrintError(&err)
-                    ),
-                };
-                let synthetic = StructuredError::from_message("Error".to_string(), message);
-                evaluate_context.emit_error(synthetic, pool).await?;
+                emit_operation_failure(evaluate_context, &err, pool).await?;
                 operation.disallow_reuse();
                 return Ok(None);
             }
@@ -1049,5 +1092,27 @@ impl Issue for NodeJsConnectIssue {
         rcstr!(
             "https://nextjs.org/docs/app/api-reference/config/next-config-js/turbopackPluginRuntimeStrategy"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::anyhow;
+    use futures_retry::{ErrorHandler, RetryPolicy};
+
+    use super::{PoolErrorHandler, WorkerExitedError};
+
+    #[test]
+    fn an_operation_whose_worker_exited_is_not_retried() {
+        let err = anyhow::Error::new(WorkerExitedError).context("failed to send");
+        assert!(matches!(
+            PoolErrorHandler.handle(1, err),
+            RetryPolicy::ForwardError(_)
+        ));
+        // Unlike other errors, e.g. a worker that was already broken before it was used.
+        assert!(matches!(
+            PoolErrorHandler.handle(1, anyhow!("the process died before it was used")),
+            RetryPolicy::Repeat
+        ));
     }
 }
