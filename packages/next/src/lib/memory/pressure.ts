@@ -32,9 +32,25 @@ export function isMemoryPressureNotification(
   )
 }
 
+/** Memory left under one limit: physical memory, or a cgroup's limit. */
+export interface MemoryHeadroom {
+  /** Bytes still available under `limit`. */
+  available: number
+  /** The limit in bytes. */
+  limit: number
+}
+
 export interface MemorySample {
-  /** Fraction of the memory limit (cgroup or physical) still available. */
+  /**
+   * Smallest fraction of a limit still available, across `headroom` (for
+   * logging).
+   */
   availableFraction: number
+  /**
+   * Every limit the build is bound by: physical memory first, then each
+   * cgroup level with a limit below it.
+   */
+  headroom: MemoryHeadroom[]
   /**
    * Linux pressure stall information: the percentage of the last 10 seconds in
    * which some (`some`) or all (`full`) tasks were stalled waiting on memory.
@@ -116,11 +132,6 @@ function getMemoryCgroup(): MemoryCgroup | undefined {
   return undefined
 }
 
-interface CgroupHeadroom {
-  limit: number
-  available: number
-}
-
 /**
  * Memory left under each cgroup limit that is below physical memory: the
  * process's own cgroup and its ancestors, since any of them can trigger an
@@ -136,9 +147,9 @@ interface CgroupHeadroom {
 function readCgroupHeadroom(
   cgroup: MemoryCgroup | undefined,
   totalMemory: number
-): CgroupHeadroom[] {
+): MemoryHeadroom[] {
   if (!cgroup) return []
-  const headroom: CgroupHeadroom[] = []
+  const headroom: MemoryHeadroom[] = []
   const consider = (
     limit: number | undefined,
     usage: number | undefined,
@@ -198,6 +209,13 @@ function readPressureStall(
   return { some: avg10('some'), full: avg10('full') }
 }
 
+function smallestFraction(headroom: MemoryHeadroom[]): number {
+  return Math.min(
+    1,
+    ...headroom.map(({ available, limit }) => Math.min(1, available / limit))
+  )
+}
+
 /** Sample how much memory is left and, on Linux, how much tasks stall on it. */
 export function readMemorySample(): MemorySample {
   const total = os.totalmem()
@@ -207,7 +225,8 @@ export function readMemorySample(): MemorySample {
       typeof process.availableMemory === 'function'
         ? process.availableMemory()
         : os.freemem()
-    return { availableFraction: Math.min(1, available / total) }
+    const headroom = [{ available, limit: total }]
+    return { availableFraction: smallestFraction(headroom), headroom }
   }
 
   // MemAvailable already excludes reclaimable page cache.
@@ -216,12 +235,13 @@ export function readMemorySample(): MemorySample {
   const memoryCgroup = getMemoryCgroup()
   // Each level is compared with its own limit, and host memory caps what
   // a cgroup can still use under its limit.
-  const availableFraction = Math.min(
-    memAvailable / total,
-    ...readCgroupHeadroom(memoryCgroup, total).map(
-      ({ limit, available }) => Math.min(memAvailable, available) / limit
-    )
-  )
+  const headroom: MemoryHeadroom[] = [
+    { available: memAvailable, limit: total },
+    ...readCgroupHeadroom(memoryCgroup, total).map(({ available, limit }) => ({
+      available: Math.min(memAvailable, available),
+      limit,
+    })),
+  ]
 
   // System-wide PSI. Inside a container this may describe the whole host, so
   // prefer the cgroup's own (cgroup v2 only) when there is one; on Vercel's
@@ -232,7 +252,8 @@ export function readMemorySample(): MemorySample {
     readPressureStall('/proc/pressure/memory')
 
   return {
-    availableFraction: Math.min(1, availableFraction),
+    availableFraction: smallestFraction(headroom),
+    headroom,
     stallSome: stall?.some,
     stallFull: stall?.full,
   }
@@ -241,6 +262,64 @@ export function readMemorySample(): MemorySample {
 function readEnvNumber(name: string, fallback: number, max = Infinity): number {
   const value = Number(process.env[name])
   return Number.isFinite(value) && value > 0 && value <= max ? value : fallback
+}
+
+const GiB = 1024 ** 3
+
+interface HeadroomThreshold {
+  /** Fraction of a limit. */
+  fraction: number
+  /** Absolute cap in bytes on `fraction` of a limit. */
+  cap: number
+}
+
+/**
+ * A headroom threshold: `fallback` of a limit, capped at `cap` bytes, unless
+ * `envName` overrides the fraction (then it's not capped, so that pressure
+ * can be forced on any machine).
+ */
+function readHeadroomThreshold(
+  envName: string,
+  fallback: number,
+  cap: number
+): HeadroomThreshold {
+  const fraction = readEnvNumber(envName, NaN, 1)
+  return Number.isNaN(fraction)
+    ? { fraction: fallback, cap }
+    : { fraction, cap: Infinity }
+}
+
+/**
+ * Keep the critical threshold from exceeding the moderate one. An explicitly
+ * overridden (uncapped) critical threshold stays uncapped.
+ */
+function atMost(
+  threshold: HeadroomThreshold,
+  bound: HeadroomThreshold
+): HeadroomThreshold {
+  return {
+    fraction: Math.min(threshold.fraction, bound.fraction),
+    cap:
+      threshold.cap === Infinity
+        ? Infinity
+        : Math.min(threshold.cap, bound.cap),
+  }
+}
+
+/**
+ * Bytes of headroom below which `threshold` is reached under `limit`. When
+ * `holding`, leaving needs 5 more points: `fraction + 0.05` of the limit, or
+ * the capped threshold scaled proportionally when the cap applies.
+ */
+function headroomBound(
+  { fraction, cap }: HeadroomThreshold,
+  limit: number,
+  holding: boolean
+): number {
+  const slack = holding ? 0.05 : 0
+  return fraction * limit <= cap
+    ? (fraction + slack) * limit
+    : (cap * (fraction + slack)) / fraction
 }
 
 /**
@@ -259,25 +338,35 @@ export function isMemoryPressureTrackingEnabled(): boolean {
 
 /**
  * Turns samples into a pressure level. Pressure is the worse of two signals:
- * - Headroom: below `__NEXT_PRIVATE_MEMORY_PRESSURE_MODERATE` (default 15%)
- *   of memory available is moderate, below
- *   `__NEXT_PRIVATE_MEMORY_PRESSURE_CRITICAL` (default 5%) is critical.
- * - Stalls (Linux): some tasks stalled on memory for 10% of the last 10
- *   seconds is moderate, all tasks stalled for 10% is critical.
+ * - Headroom, for each limit the build is bound by (physical memory and each
+ *   cgroup level): less than min(15% of the limit, 2 GiB) available is
+ *   moderate, less than min(5%, 1 GiB) is critical. The caps keep a large
+ *   machine from forcing GCs with many GiB still free. The fractions can be
+ *   overridden with `__NEXT_PRIVATE_MEMORY_PRESSURE_MODERATE` /
+ *   `_CRITICAL`; an overridden fraction isn't capped.
+ * - Stalls (Linux pressure stall information): some tasks stalled on memory
+ *   for 10% of the last 10 seconds is moderate, all tasks stalled for 10% is
+ *   critical.
+ *
+ * Stalls alone aren't enough: without swap, a cgroup's `memory.max` can be
+ * hit (and a worker OOM-killed) before tasks stall noticeably, so headroom is
+ * needed as an early signal.
  *
  * A level is left only once the signals are comfortably below its threshold
- * again, so the level doesn't flap around a threshold.
+ * again, so the level doesn't flap around a threshold: headroom must be
+ * 5 points above the threshold's fraction (scaled proportionally when the
+ * cap applies), and stalls at half their threshold.
  */
 export class MemoryPressureTracker {
   private level: MemoryPressureLevel = 'none'
-  private readonly moderate = readEnvNumber(
+  private readonly moderate = readHeadroomThreshold(
     '__NEXT_PRIVATE_MEMORY_PRESSURE_MODERATE',
     0.15,
-    1
+    2 * GiB
   )
-  private readonly critical = Math.min(
-    this.moderate,
-    readEnvNumber('__NEXT_PRIVATE_MEMORY_PRESSURE_CRITICAL', 0.05, 1)
+  private readonly critical = atMost(
+    readHeadroomThreshold('__NEXT_PRIVATE_MEMORY_PRESSURE_CRITICAL', 0.05, GiB),
+    this.moderate
   )
   private readonly stallThreshold = 10
 
@@ -289,24 +378,28 @@ export class MemoryPressureTracker {
   update(sample: MemorySample = readMemorySample()): MemoryPressureLevel {
     const rank = (level: MemoryPressureLevel) =>
       level === 'critical' ? 2 : level === 'moderate' ? 1 : 0
-    // When leaving a level, require headroom 5 points above its threshold
-    // and stalls at half of theirs.
     const holding = (level: MemoryPressureLevel) =>
       rank(this.level) >= rank(level)
-    const headroomSlack = (level: MemoryPressureLevel) =>
-      holding(level) ? 0.05 : 0
     const stallLimit = (level: MemoryPressureLevel) =>
       holding(level) ? this.stallThreshold / 2 : this.stallThreshold
+    const lowHeadroom = (
+      level: MemoryPressureLevel,
+      threshold: HeadroomThreshold
+    ) =>
+      sample.headroom.some(
+        ({ available, limit }) =>
+          available < headroomBound(threshold, limit, holding(level))
+      )
 
-    const { availableFraction, stallSome = 0, stallFull = 0 } = sample
+    const { stallSome = 0, stallFull = 0 } = sample
     let next: MemoryPressureLevel = 'none'
     if (
-      availableFraction < this.critical + headroomSlack('critical') ||
+      lowHeadroom('critical', this.critical) ||
       stallFull >= stallLimit('critical')
     ) {
       next = 'critical'
     } else if (
-      availableFraction < this.moderate + headroomSlack('moderate') ||
+      lowHeadroom('moderate', this.moderate) ||
       stallSome >= stallLimit('moderate')
     ) {
       next = 'moderate'
@@ -317,7 +410,7 @@ export class MemoryPressureTracker {
         'memory pressure %s -> %s (%d% available, stalls some=%s full=%s)',
         this.level,
         next,
-        Math.round(availableFraction * 100),
+        Math.round(sample.availableFraction * 100),
         sample.stallSome ?? 'n/a',
         sample.stallFull ?? 'n/a'
       )

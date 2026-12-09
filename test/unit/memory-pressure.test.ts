@@ -1,6 +1,7 @@
 import fs from 'fs'
 import os from 'os'
 import {
+  type MemorySample,
   MemoryPressureTracker,
   readMemorySample,
   startMemoryPressureMonitor,
@@ -47,6 +48,7 @@ describe('memory pressure', () => {
       })
       expect(readMemorySample()).toEqual({
         availableFraction: 0.25,
+        headroom: [{ available: 4 * GiB, limit: 16 * GiB }],
         stallSome: 1.5,
         stallFull: 0.5,
       })
@@ -67,6 +69,11 @@ describe('memory pressure', () => {
       // The cgroup's own PSI wins over the system-wide one.
       expect(sample.stallSome).toBe(12)
       expect(sample.stallFull).toBe(3)
+      // Each constraint is reported against its own limit.
+      expect(sample.headroom).toEqual([
+        { available: 10 * GiB, limit: 16 * GiB },
+        { available: expect.closeTo(0.4 * GiB, -3), limit: 4 * GiB },
+      ])
     })
 
     it("uses a cgroup v2 ancestor's limit when it is the tightest", () => {
@@ -176,41 +183,109 @@ describe('memory pressure', () => {
   })
 
   describe('MemoryPressureTracker', () => {
-    it('applies thresholds with hysteresis', () => {
+    /** A sample with one memory constraint of `limitGiB` and no stalls. */
+    const sample = (
+      availableGiB: number,
+      limitGiB: number,
+      stalls: { stallSome?: number; stallFull?: number } = {}
+    ): MemorySample => ({
+      availableFraction: availableGiB / limitGiB,
+      headroom: [{ available: availableGiB * GiB, limit: limitGiB * GiB }],
+      ...stalls,
+    })
+
+    it('applies fractional thresholds with hysteresis below the caps', () => {
       const tracker = new MemoryPressureTracker()
-      expect(tracker.update({ availableFraction: 0.5 })).toBe('none')
-      expect(tracker.update({ availableFraction: 0.14 })).toBe('moderate')
+      const at = (fraction: number) => tracker.update(sample(fraction * 4, 4))
+      expect(at(0.5)).toBe('none')
+      expect(at(0.14)).toBe('moderate')
       // Leaving a level needs 5 points of headroom above its threshold.
-      expect(tracker.update({ availableFraction: 0.17 })).toBe('moderate')
-      expect(tracker.update({ availableFraction: 0.21 })).toBe('none')
-      expect(tracker.update({ availableFraction: 0.04 })).toBe('critical')
-      expect(tracker.update({ availableFraction: 0.08 })).toBe('critical')
-      expect(tracker.update({ availableFraction: 0.12 })).toBe('moderate')
+      expect(at(0.17)).toBe('moderate')
+      expect(at(0.21)).toBe('none')
+      expect(at(0.04)).toBe('critical')
+      expect(at(0.08)).toBe('critical')
+      expect(at(0.12)).toBe('moderate')
+    })
+
+    it('caps the thresholds on large machines', () => {
+      const tracker = new MemoryPressureTracker()
+      // 20 GiB free is below 15% of 256 GiB, but well above the 2 GiB cap.
+      expect(tracker.update(sample(20, 256))).toBe('none')
+      expect(tracker.update(sample(1.5, 256))).toBe('moderate')
+      expect(tracker.update(sample(0.5, 256))).toBe('critical')
+    })
+
+    it('scales the hysteresis margin with a capped threshold', () => {
+      const tracker = new MemoryPressureTracker()
+      expect(tracker.update(sample(1.9, 256))).toBe('moderate')
+      // Leaving moderate needs 2 GiB × (20% / 15%) ≈ 2.67 GiB.
+      expect(tracker.update(sample(2.5, 256))).toBe('moderate')
+      expect(tracker.update(sample(2.8, 256))).toBe('none')
+      expect(tracker.update(sample(0.9, 256))).toBe('critical')
+      // Leaving critical needs 1 GiB × (10% / 5%) = 2 GiB.
+      expect(tracker.update(sample(1.8, 256))).toBe('critical')
+      expect(tracker.update(sample(2.1, 256))).toBe('moderate')
+    })
+
+    it('takes the worst of several constraints', () => {
+      const tracker = new MemoryPressureTracker()
+      expect(
+        tracker.update({
+          availableFraction: 0.1,
+          headroom: [
+            // The host has plenty left...
+            { available: 100 * GiB, limit: 256 * GiB },
+            // ...but the build's cgroup is nearly full.
+            { available: 0.15 * GiB, limit: 4 * GiB },
+          ],
+        })
+      ).toBe('critical')
     })
 
     it('escalates on memory stalls', () => {
       const tracker = new MemoryPressureTracker()
+      expect(tracker.update(sample(16, 16, { stallSome: 10 }))).toBe('moderate')
       expect(
-        tracker.update({ availableFraction: 1, stallSome: 10, stallFull: 0 })
-      ).toBe('moderate')
-      expect(
-        tracker.update({ availableFraction: 1, stallSome: 10, stallFull: 10 })
+        tracker.update(sample(16, 16, { stallSome: 10, stallFull: 10 }))
       ).toBe('critical')
       // Stalls must drop to half the threshold to leave a level.
       expect(
-        tracker.update({ availableFraction: 1, stallSome: 6, stallFull: 4 })
+        tracker.update(sample(16, 16, { stallSome: 6, stallFull: 4 }))
       ).toBe('moderate')
-      expect(
-        tracker.update({ availableFraction: 1, stallSome: 4, stallFull: 0 })
-      ).toBe('none')
+      expect(tracker.update(sample(16, 16, { stallSome: 4 }))).toBe('none')
     })
 
     it('reads threshold overrides from the environment', () => {
       process.env.__NEXT_PRIVATE_MEMORY_PRESSURE_MODERATE = '1'
       process.env.__NEXT_PRIVATE_MEMORY_PRESSURE_CRITICAL = '1'
-      expect(
-        new MemoryPressureTracker().update({ availableFraction: 0.9 })
-      ).toBe('critical')
+      expect(new MemoryPressureTracker().update(sample(0.9, 1))).toBe(
+        'critical'
+      )
+    })
+
+    it('does not cap an overridden threshold', () => {
+      process.env.__NEXT_PRIVATE_MEMORY_PRESSURE_MODERATE = '0.5'
+      const tracker = new MemoryPressureTracker()
+      expect(tracker.update(sample(100, 256))).toBe('moderate')
+      // The critical threshold isn't overridden, so it's still capped.
+      expect(tracker.update(sample(5, 256))).toBe('moderate')
+      expect(tracker.update(sample(0.5, 256))).toBe('critical')
+    })
+
+    it('does not cap an overridden critical threshold', () => {
+      process.env.__NEXT_PRIVATE_MEMORY_PRESSURE_CRITICAL = '1'
+      // The critical fraction is clamped to the moderate one (15%), uncapped.
+      expect(new MemoryPressureTracker().update(sample(20, 256))).toBe(
+        'critical'
+      )
+    })
+
+    it('leaves a level with a tiny overridden threshold', () => {
+      process.env.__NEXT_PRIVATE_MEMORY_PRESSURE_MODERATE = '1e-320'
+      process.env.__NEXT_PRIVATE_MEMORY_PRESSURE_CRITICAL = '1e-320'
+      const tracker = new MemoryPressureTracker()
+      expect(tracker.update(sample(4, 4, { stallFull: 10 }))).toBe('critical')
+      expect(tracker.update(sample(4, 4))).toBe('none')
     })
   })
 
